@@ -43,7 +43,11 @@ test("a shared startup failure allows a fresh attempt", async (t) => {
   const start = t.mock.method(TranslationBridge.prototype, "start", async function (this: TranslationBridge) {
     this.status = "active";
   });
-  start.mock.mockImplementationOnce(async () => { throw error; });
+  start.mock.mockImplementationOnce(async function (this: TranslationBridge) {
+    this.status = "error";
+    throw error;
+  });
+  const stop = t.mock.method(TranslationBridge.prototype, "stop");
   t.after(() => manager.removeAllTranslations("retry"));
 
   const subscribe = () => manager.getOrCreate("retry", "fr", "speaker");
@@ -53,6 +57,7 @@ test("a shared startup failure allows a fresh attempt", async (t) => {
     { status: "rejected", reason: error },
   ]);
   assert.deepEqual(manager.getActiveTranslations("retry"), []);
+  assert.equal(stop.mock.callCount(), 1);
   const bridge = await subscribe();
   assert.equal(bridge.subscriberCount, 1);
   assert.equal(start.mock.callCount(), 2);
@@ -73,4 +78,17 @@ test("stopping the last stale bridge keeps its replacement registered", async (t
   assert.equal(first, second);
   assert.equal(start.mock.callCount(), 2);
   assert.equal(manager.getActiveTranslations("replace")[0].subscriberCount, 2);
+});
+
+test("a cleanup failure leaves the original startup error and no stale entry", async (t) => {
+  const manager = TranslationSessionManager.getInstance();
+  const error = new Error("startup failed");
+  t.mock.method(TranslationBridge.prototype, "start", async () => { throw error; });
+  const stop = t.mock.method(TranslationBridge.prototype, "stop", async () => {
+    throw new Error("disconnect failed");
+  });
+  t.after(() => manager.removeAllTranslations("cleanup"));
+  await assert.rejects(manager.getOrCreate("cleanup", "fr", "speaker"), (reason) => reason === error);
+  assert.equal(stop.mock.callCount(), 1);
+  assert.deepEqual(manager.getActiveTranslations("cleanup"), []);
 });

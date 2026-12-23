@@ -114,9 +114,7 @@ class TranslationSessionManager {
           `[SessionManager] Cleaning up stale bridge for ${targetLanguage}`
         );
         await existingBridge.stop();
-        if (languageMap.get(targetLanguage) === existingBridge) {
-          languageMap.delete(targetLanguage);
-        }
+        this.forgetBridge(existingBridge);
         // The stop callback may have removed the map or another request may
         // have installed a replacement while we were waiting.
         return this.getOrCreate(sessionId, targetLanguage, organizerIdentity);
@@ -145,38 +143,41 @@ class TranslationSessionManager {
       config
     );
 
-    bridge.onStop = () => {
-      const languageMap = this.translations.get(sessionId);
-      if (languageMap?.get(targetLanguage) === bridge) {
-        languageMap.delete(targetLanguage);
-        if (languageMap.size === 0) {
-          this.translations.delete(sessionId);
-          console.log(
-            `[SessionManager] Cleaned up active translations for session ${sessionId} as all translation bridges stopped.`
-          );
-        }
-      }
-    };
+    bridge.onStop = () => this.forgetBridge(bridge);
 
     // Publish the bridge and its startup promise before yielding.
     if (!languageMap) {
       languageMap = new Map();
       this.translations.set(sessionId, languageMap);
     }
+    bridge.subscriberCount = 1;
     languageMap.set(targetLanguage, bridge);
 
     try {
       const startup = bridge.start();
       this.starts.set(bridge, startup);
       await startup;
-      bridge.subscriberCount = 1;
       return bridge;
     } catch (error) {
-      bridge.onStop?.();
+      // Startup may have joined the room before the Gemini connection failed.
+      try {
+        await bridge.stop();
+      } catch {
+        console.warn(`[SessionManager] Failed to stop ${targetLanguage} after startup failed`);
+      }
+      this.forgetBridge(bridge);
       throw error;
     } finally {
       this.starts.delete(bridge);
     }
+  }
+
+  private forgetBridge(bridge: TranslationBridge): void {
+    const { sessionId, targetLanguage } = bridge;
+    const current = this.translations.get(sessionId);
+    if (current?.get(targetLanguage) !== bridge) return;
+    current.delete(targetLanguage);
+    if (current.size === 0) this.translations.delete(sessionId);
   }
 
   getActiveTranslations(sessionId: string): TranslationInfo[] {
