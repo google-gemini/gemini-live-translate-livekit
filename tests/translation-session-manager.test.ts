@@ -1,0 +1,76 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { TranslationBridge } from "../src/lib/translation-bridge";
+import TranslationSessionManager from "../src/lib/translation-session-manager";
+
+test("listeners share a pending bridge only within one room and language", async (t) => {
+  const manager = TranslationSessionManager.getInstance();
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => { release = resolve; });
+  const start = t.mock.method(TranslationBridge.prototype, "start", async function (this: TranslationBridge) {
+    await ready;
+    this.status = "active";
+  });
+  t.after(async () => {
+    await manager.removeAllTranslations("room1");
+    await manager.removeAllTranslations("room2");
+  });
+
+  const listeners = [
+    manager.getOrCreate("room1", "fr", "speaker"),
+    manager.getOrCreate("room1", "fr", "speaker"),
+    manager.getOrCreate("room1", "es", "speaker"),
+    manager.getOrCreate("room2", "fr", "speaker"),
+  ];
+  release();
+  const [first, second, otherLanguage, otherRoom] = await Promise.all(listeners);
+  assert.equal(start.mock.callCount(), 3);
+  assert.equal(first, second);
+  assert.notEqual(first, otherLanguage);
+  assert.notEqual(first, otherRoom);
+  assert.equal(first.subscriberCount, 2);
+  await manager.unsubscribe("room1", "fr");
+  assert.equal(first.status, "active");
+  await manager.unsubscribe("room1", "fr");
+  assert.equal(first.status, "closed");
+  assert.equal(otherLanguage.status, "active");
+});
+
+test("a shared startup failure allows a fresh attempt", async (t) => {
+  const manager = TranslationSessionManager.getInstance();
+  const error = new Error("could not join");
+  const start = t.mock.method(TranslationBridge.prototype, "start", async function (this: TranslationBridge) {
+    this.status = "active";
+  });
+  start.mock.mockImplementationOnce(async () => { throw error; });
+  t.after(() => manager.removeAllTranslations("retry"));
+
+  const subscribe = () => manager.getOrCreate("retry", "fr", "speaker");
+  const calls = await Promise.allSettled([subscribe(), subscribe()]);
+  assert.deepEqual(calls, [
+    { status: "rejected", reason: error },
+    { status: "rejected", reason: error },
+  ]);
+  assert.deepEqual(manager.getActiveTranslations("retry"), []);
+  const bridge = await subscribe();
+  assert.equal(bridge.subscriberCount, 1);
+  assert.equal(start.mock.callCount(), 2);
+});
+
+test("stopping the last stale bridge keeps its replacement registered", async (t) => {
+  const manager = TranslationSessionManager.getInstance();
+  const start = t.mock.method(TranslationBridge.prototype, "start", async function (this: TranslationBridge) {
+    this.status = "active";
+  });
+  t.after(() => manager.removeAllTranslations("replace"));
+  const subscribe = () => manager.getOrCreate("replace", "de", "speaker");
+  const old = await subscribe();
+  old.status = "error";
+  const [first, second] = await Promise.all([subscribe(), subscribe()]);
+  old.onStop?.();
+  assert.notEqual(first, old);
+  assert.equal(first, second);
+  assert.equal(start.mock.callCount(), 2);
+  assert.equal(manager.getActiveTranslations("replace")[0].subscriberCount, 2);
+});

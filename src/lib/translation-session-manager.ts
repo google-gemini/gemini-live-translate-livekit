@@ -47,6 +47,7 @@ const globalForSessionManager = global as unknown as {
 class TranslationSessionManager {
   // Map<sessionId, Map<languageCode, TranslationBridge>>
   private translations: Map<string, Map<string, TranslationBridge>> = new Map();
+  private readonly starts = new WeakMap<TranslationBridge, Promise<void>>();
 
   // Map<sessionId, SessionInfo>
   private sessions: Map<string, SessionInfo> = new Map();
@@ -95,6 +96,11 @@ class TranslationSessionManager {
     let languageMap = this.translations.get(sessionId);
     if (languageMap) {
       const existingBridge = languageMap.get(targetLanguage);
+      const pending = existingBridge && this.starts.get(existingBridge);
+      if (pending) {
+        // A second subscriber must wait for the same startup, including its failure.
+        await pending;
+      }
       if (existingBridge && existingBridge.status === "active") {
         console.log(
           `[SessionManager] Reusing existing bridge for ${targetLanguage} in session ${sessionId}`
@@ -108,7 +114,12 @@ class TranslationSessionManager {
           `[SessionManager] Cleaning up stale bridge for ${targetLanguage}`
         );
         await existingBridge.stop();
-        languageMap.delete(targetLanguage);
+        if (languageMap.get(targetLanguage) === existingBridge) {
+          languageMap.delete(targetLanguage);
+        }
+        // The stop callback may have removed the map or another request may
+        // have installed a replacement while we were waiting.
+        return this.getOrCreate(sessionId, targetLanguage, organizerIdentity);
       }
     }
 
@@ -136,7 +147,7 @@ class TranslationSessionManager {
 
     bridge.onStop = () => {
       const languageMap = this.translations.get(sessionId);
-      if (languageMap) {
+      if (languageMap?.get(targetLanguage) === bridge) {
         languageMap.delete(targetLanguage);
         if (languageMap.size === 0) {
           this.translations.delete(sessionId);
@@ -147,7 +158,7 @@ class TranslationSessionManager {
       }
     };
 
-    // Store the bridge before starting (to prevent race conditions)
+    // Publish the bridge and its startup promise before yielding.
     if (!languageMap) {
       languageMap = new Map();
       this.translations.set(sessionId, languageMap);
@@ -155,13 +166,16 @@ class TranslationSessionManager {
     languageMap.set(targetLanguage, bridge);
 
     try {
-      await bridge.start();
+      const startup = bridge.start();
+      this.starts.set(bridge, startup);
+      await startup;
       bridge.subscriberCount = 1;
       return bridge;
     } catch (error) {
-      // Clean up on failure
-      languageMap.delete(targetLanguage);
+      bridge.onStop?.();
       throw error;
+    } finally {
+      this.starts.delete(bridge);
     }
   }
 
