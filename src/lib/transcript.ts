@@ -15,6 +15,11 @@
  */
 
 export function splitIntoParagraphs(text: string, sentencesPerParagraph = 2): string[] {
+  if (!text.trim()) return [];
+  const groupSize = Number.isFinite(sentencesPerParagraph)
+    ? Math.max(1, Math.floor(sentencesPerParagraph))
+    : 1;
+
   // Slice between sentence endings so periods inside numbers or URLs never
   // discard part of the transcript.
   const sentences: string[] = [];
@@ -30,8 +35,8 @@ export function splitIntoParagraphs(text: string, sentencesPerParagraph = 2): st
   sentences[sentences.length - 1] += text.slice(start);
 
   const paragraphs: string[] = [];
-  for (let i = 0; i < sentences.length; i += sentencesPerParagraph) {
-    const chunk = sentences.slice(i, i + sentencesPerParagraph).join("").trim();
+  for (let i = 0; i < sentences.length; i += groupSize) {
+    const chunk = sentences.slice(i, i + groupSize).join("").trim();
     if (chunk) {
       paragraphs.push(chunk);
     }
