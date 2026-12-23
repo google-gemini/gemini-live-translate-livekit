@@ -25,6 +25,7 @@ import {
 } from "@livekit/components-react";
 import "@livekit/components-styles";
 import { Track, RoomEvent } from "livekit-client";
+import { splitIntoParagraphs } from "@/lib/transcript";
 import LanguageSelector from "./components/LanguageSelector";
 
 interface TranscriptEntry {
@@ -33,38 +34,6 @@ interface TranscriptEntry {
   language: string;
   final: boolean;
   timestamp: number;
-}
-
-function splitIntoParagraphs(text: string, sentencesPerParagraph = 2): string[] {
-  // A sentence ends with a punctuation mark (. ? !) followed by space or end of string.
-  const sentenceRegex = /[^.!?]+[.!?]+(?:\s+|$)/g;
-  const matches = text.match(sentenceRegex);
-
-  if (!matches) {
-    return [text];
-  }
-
-  const paragraphs: string[] = [];
-  for (let i = 0; i < matches.length; i += sentencesPerParagraph) {
-    const chunk = matches.slice(i, i + sentencesPerParagraph).join("").trim();
-    if (chunk) {
-      paragraphs.push(chunk);
-    }
-  }
-
-  const matchedTextLength = matches.join("").length;
-  if (matchedTextLength < text.length) {
-    const remaining = text.slice(matchedTextLength).trim();
-    if (remaining) {
-      if (paragraphs.length > 0) {
-        paragraphs[paragraphs.length - 1] += " " + remaining;
-      } else {
-        paragraphs.push(remaining);
-      }
-    }
-  }
-
-  return paragraphs;
 }
 
 function AttendeeView({ sessionId }: { sessionId: string }) {
