@@ -29,7 +29,7 @@ export function splitIntoParagraphs(text: string, sentencesPerParagraph = 2): st
     sentences.push(text.slice(start, end));
     start = end;
   }
-  if (!sentences.length) return [text];
+  if (!sentences.length) return [text.trim()];
 
   // Keep the in-progress tail with the most recent complete sentence.
   sentences[sentences.length - 1] += text.slice(start);
