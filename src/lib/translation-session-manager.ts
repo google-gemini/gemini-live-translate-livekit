@@ -47,6 +47,7 @@ const globalForSessionManager = global as unknown as {
 class TranslationSessionManager {
   // Map<sessionId, Map<languageCode, TranslationBridge>>
   private translations: Map<string, Map<string, TranslationBridge>> = new Map();
+  private readonly pending = new WeakMap<TranslationBridge, Promise<void>>();
 
   // Map<sessionId, SessionInfo>
   private sessions: Map<string, SessionInfo> = new Map();
@@ -95,6 +96,12 @@ class TranslationSessionManager {
     let languageMap = this.translations.get(sessionId);
     if (languageMap) {
       const existingBridge = languageMap.get(targetLanguage);
+      const pending = existingBridge && this.pending.get(existingBridge);
+      if (pending) {
+        // The bridge may have been removed during disconnect. Look it up again.
+        await pending;
+        return this.getOrCreate(sessionId, targetLanguage, organizerIdentity);
+      }
       if (existingBridge && existingBridge.status === "active") {
         console.log(
           `[SessionManager] Reusing existing bridge for ${targetLanguage} in session ${sessionId}`
@@ -108,7 +115,10 @@ class TranslationSessionManager {
           `[SessionManager] Cleaning up stale bridge for ${targetLanguage}`
         );
         await existingBridge.stop();
-        languageMap.delete(targetLanguage);
+        this.forgetBridge(existingBridge);
+        // The stop callback may have removed the map or another request may
+        // have installed a replacement while we were waiting.
+        return this.getOrCreate(sessionId, targetLanguage, organizerIdentity);
       }
     }
 
@@ -134,35 +144,42 @@ class TranslationSessionManager {
       config
     );
 
-    bridge.onStop = () => {
-      const languageMap = this.translations.get(sessionId);
-      if (languageMap) {
-        languageMap.delete(targetLanguage);
-        if (languageMap.size === 0) {
-          this.translations.delete(sessionId);
-          console.log(
-            `[SessionManager] Cleaned up active translations for session ${sessionId} as all translation bridges stopped.`
-          );
-        }
-      }
-    };
+    bridge.onStop = () => this.forgetBridge(bridge);
 
-    // Store the bridge before starting (to prevent race conditions)
+    // Publish the bridge and its startup promise before yielding.
     if (!languageMap) {
       languageMap = new Map();
       this.translations.set(sessionId, languageMap);
     }
+    bridge.subscriberCount = 1;
     languageMap.set(targetLanguage, bridge);
 
     try {
-      await bridge.start();
-      bridge.subscriberCount = 1;
+      const startup = bridge.start();
+      this.pending.set(bridge, startup);
+      await startup;
       return bridge;
     } catch (error) {
-      // Clean up on failure
-      languageMap.delete(targetLanguage);
+      // Existing waiters keep the startup error. New callers wait for the old
+      // identity to disconnect before competing to create its replacement.
+      const cleanup = bridge.stop().catch(() => {
+        console.warn(`[SessionManager] Failed to stop ${targetLanguage} after startup failed`);
+      });
+      this.pending.set(bridge, cleanup);
+      await cleanup;
+      this.forgetBridge(bridge);
       throw error;
+    } finally {
+      this.pending.delete(bridge);
     }
+  }
+
+  private forgetBridge(bridge: TranslationBridge): void {
+    const { sessionId, targetLanguage } = bridge;
+    const current = this.translations.get(sessionId);
+    if (current?.get(targetLanguage) !== bridge) return;
+    current.delete(targetLanguage);
+    if (current.size === 0) this.translations.delete(sessionId);
   }
 
   getActiveTranslations(sessionId: string): TranslationInfo[] {

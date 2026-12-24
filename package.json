@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "tsc -p tests && cd build/tests && node --test"
   },
   "dependencies": {
     "@livekit/components-react": "^2.9.21",
