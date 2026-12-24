@@ -1,0 +1,57 @@
+/**
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { splitIntoParagraphs } from "../src/lib/transcript";
+
+test("empty deltas produce no paragraphs", () => {
+  assert.deepEqual(splitIntoParagraphs(""), []);
+  assert.deepEqual(splitIntoParagraphs(" \n\t "), []);
+});
+
+test("trims unfinished text without changing its internal whitespace", () => {
+  assert.deepEqual(splitIntoParagraphs("  hello  "), ["hello"]);
+  assert.deepEqual(splitIntoParagraphs("\n  still  talking\t"), ["still  talking"]);
+});
+
+test("invalid group sizes still make progress and preserve the text", () => {
+  for (const size of [NaN, Infinity, 1.5, 0, -1]) {
+    assert.deepEqual(splitIntoParagraphs("One. Two.", size), ["One.", "Two."]);
+  }
+});
+
+test("preserves decimal values and the unfinished tail", () => {
+  assert.deepEqual(splitIntoParagraphs("It costs 3.50 today. Next"), [
+    "It costs 3.50 today. Next",
+  ]);
+});
+
+test("preserves a URL and repeated punctuation across paragraph breaks", () => {
+  assert.deepEqual(splitIntoParagraphs("Visit example.org now! Ready?! Yes. We are"), [
+    "Visit example.org now! Ready?!",
+    "Yes. We are",
+  ]);
+});
+
+test("retains the current grouping while a new sentence is in progress", () => {
+  assert.deepEqual(splitIntoParagraphs("One. Two! Still talking"), [
+    "One. Two! Still talking",
+  ]);
+  assert.deepEqual(splitIntoParagraphs("One. Two! Three?"), ["One. Two!", "Three?"]);
+  assert.deepEqual(splitIntoParagraphs("Waiting for more"), ["Waiting for more"]);
+});
