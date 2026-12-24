@@ -47,7 +47,7 @@ const globalForSessionManager = global as unknown as {
 class TranslationSessionManager {
   // Map<sessionId, Map<languageCode, TranslationBridge>>
   private translations: Map<string, Map<string, TranslationBridge>> = new Map();
-  private readonly starts = new WeakMap<TranslationBridge, Promise<void>>();
+  private readonly pending = new WeakMap<TranslationBridge, Promise<void>>();
 
   // Map<sessionId, SessionInfo>
   private sessions: Map<string, SessionInfo> = new Map();
@@ -96,10 +96,11 @@ class TranslationSessionManager {
     let languageMap = this.translations.get(sessionId);
     if (languageMap) {
       const existingBridge = languageMap.get(targetLanguage);
-      const pending = existingBridge && this.starts.get(existingBridge);
+      const pending = existingBridge && this.pending.get(existingBridge);
       if (pending) {
-        // A second subscriber must wait for the same startup, including its failure.
+        // The bridge may have been removed during disconnect. Look it up again.
         await pending;
+        return this.getOrCreate(sessionId, targetLanguage, organizerIdentity);
       }
       if (existingBridge && existingBridge.status === "active") {
         console.log(
@@ -155,20 +156,21 @@ class TranslationSessionManager {
 
     try {
       const startup = bridge.start();
-      this.starts.set(bridge, startup);
+      this.pending.set(bridge, startup);
       await startup;
       return bridge;
     } catch (error) {
-      // Startup may have joined the room before the Gemini connection failed.
-      try {
-        await bridge.stop();
-      } catch {
+      // Existing waiters keep the startup error. New callers wait for the old
+      // identity to disconnect before competing to create its replacement.
+      const cleanup = bridge.stop().catch(() => {
         console.warn(`[SessionManager] Failed to stop ${targetLanguage} after startup failed`);
-      }
+      });
+      this.pending.set(bridge, cleanup);
+      await cleanup;
       this.forgetBridge(bridge);
       throw error;
     } finally {
-      this.starts.delete(bridge);
+      this.pending.delete(bridge);
     }
   }
 

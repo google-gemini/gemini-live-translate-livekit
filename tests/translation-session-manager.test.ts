@@ -1,3 +1,19 @@
+/**
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -61,6 +77,40 @@ test("a shared startup failure allows a fresh attempt", async (t) => {
   const bridge = await subscribe();
   assert.equal(bridge.subscriberCount, 1);
   assert.equal(start.mock.callCount(), 2);
+});
+
+test("retries during a failed startup's disconnect share a fresh bridge", async (t) => {
+  const manager = TranslationSessionManager.getInstance();
+  const error = new Error("startup failed");
+  let disconnecting!: () => void;
+  let finish!: () => void;
+  const stopping = new Promise<void>((resolve) => { disconnecting = resolve; });
+  const disconnected = new Promise<void>((resolve) => { finish = resolve; });
+  const start = t.mock.method(TranslationBridge.prototype, "start", async function (this: TranslationBridge) {
+    this.status = "active";
+  });
+  start.mock.mockImplementationOnce(async () => { throw error; });
+  const stop = t.mock.method(TranslationBridge.prototype, "stop");
+  stop.mock.mockImplementationOnce(async function (this: TranslationBridge) {
+    this.status = "closed";
+    disconnecting();
+    await disconnected;
+    this.onStop?.();
+  });
+  t.after(() => manager.removeAllTranslations("disconnect"));
+
+  const subscribe = () => manager.getOrCreate("disconnect", "fr", "speaker");
+  const original = assert.rejects(subscribe(), (reason) => reason === error);
+  await stopping;
+  const retries = Promise.all([subscribe(), subscribe()]);
+  assert.equal(start.mock.callCount(), 1);
+  finish();
+  await original;
+  const [first, second] = await retries;
+  assert.equal(first, second);
+  assert.equal(first.subscriberCount, 2);
+  assert.equal(start.mock.callCount(), 2);
+  assert.equal(stop.mock.callCount(), 1);
 });
 
 test("stopping the last stale bridge keeps its replacement registered", async (t) => {
