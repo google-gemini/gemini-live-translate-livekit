@@ -250,23 +250,21 @@ class TranslationSessionManager {
   }
 
   async removeAllTranslations(sessionId: string): Promise<void> {
-    const failures: unknown[] = [];
+    // Detach the old session before yielding so a replacement can reuse its ID.
     const languageMap = this.translations.get(sessionId);
-    if (languageMap) {
-      for (const [, bridge] of languageMap) {
-        bridge.onStop = undefined;
-        try {
-          await bridge.stop();
-        } catch (error) {
-          // A failed disconnect must not leave other languages running.
-          failures.push(error);
-        }
-      }
-      languageMap.clear();
-      this.translations.delete(sessionId);
-    }
+    this.translations.delete(sessionId);
     this.sessions.delete(sessionId);
-    if (failures.length) throw failures[0];
+
+    if (languageMap) {
+      const stops = Array.from(languageMap.values(), async (bridge) => {
+        bridge.onStop = undefined;
+        await bridge.stop();
+      });
+      // Wait for every disconnect and report the first failure in registration order.
+      const results = await Promise.allSettled(stops);
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
+    }
     console.log(
       `[SessionManager] Removed all bridges and session for ${sessionId}`
     );

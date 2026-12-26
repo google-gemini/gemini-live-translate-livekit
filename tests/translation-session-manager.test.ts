@@ -163,3 +163,35 @@ test("session cleanup stops the other languages even if a disconnect fails", asy
   assert.deepEqual(manager.getActiveTranslations(room), []);
   assert.equal(manager.getSession(room), undefined);
 });
+
+test("disconnects start together and a later session with the same ID survives", async (t) => {
+  const manager = TranslationSessionManager.getInstance();
+  const room = "parallel-disconnect";
+  t.mock.method(TranslationBridge.prototype, "start", async function (this: TranslationBridge) {
+    this.status = "active";
+  });
+  manager.createSession(room, "old");
+  const first = await manager.getOrCreate(room, "fr", "old");
+  const second = await manager.getOrCreate(room, "es", "old");
+  const error = new Error("first disconnect");
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  t.mock.method(first, "stop", async () => {
+    await gate;
+    throw error;
+  });
+  const stop = t.mock.method(second, "stop", async () => { throw new Error("second disconnect"); });
+
+  const cleanup = assert.rejects(manager.removeAllTranslations(room), (reason) => reason === error);
+  const started = stop.mock.callCount();
+  const next = manager.createSession(room, "new");
+  const replacement = await manager.getOrCreate(room, "de", "new");
+  t.after(() => manager.removeAllTranslations(room));
+  release();
+  await cleanup;
+
+  assert.equal(started, 1);
+  assert.equal(manager.getSession(room), next);
+  assert.deepEqual(manager.getActiveTranslations(room).map((item) => item.language), ["de"]);
+  assert.equal(replacement.status, "active");
+});
