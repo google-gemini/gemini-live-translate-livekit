@@ -142,3 +142,24 @@ test("a cleanup failure leaves the original startup error and no stale entry", a
   assert.equal(stop.mock.callCount(), 1);
   assert.deepEqual(manager.getActiveTranslations("cleanup"), []);
 });
+
+test("session cleanup stops the other languages even if a disconnect fails", async (t) => {
+  const manager = TranslationSessionManager.getInstance();
+  t.mock.method(TranslationBridge.prototype, "start", async function (this: TranslationBridge) {
+    this.status = "active";
+  });
+  const room = "partial-disconnect";
+  manager.createSession(room, "speaker");
+  const first = await manager.getOrCreate(room, "fr", "speaker");
+  const second = await manager.getOrCreate(room, "de", "speaker");
+  const error = new Error("disconnect failed");
+  t.mock.method(first, "stop", async () => {
+    first.status = "closed";
+    throw error;
+  });
+
+  await assert.rejects(manager.removeAllTranslations(room), (reason) => reason === error);
+  assert.equal(second.status, "closed");
+  assert.deepEqual(manager.getActiveTranslations(room), []);
+  assert.equal(manager.getSession(room), undefined);
+});
