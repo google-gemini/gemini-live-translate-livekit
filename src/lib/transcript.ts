@@ -24,11 +24,20 @@ export function splitIntoParagraphs(text: string, sentencesPerParagraph = 2): st
   // repeated marks once and keep closing brackets and quotes with the text.
   // Other sentence endings still need whitespace or the end of the input
   // so periods inside numbers and URLs stay intact.
-  const endings = /[。！？｡]+[\p{Pe}\p{Pf}]*|\p{Sentence_Terminal}(?=\s|$)/gu;
+  const endings = /[。！？｡．]+[\p{Pe}\p{Pf}]*|\p{Sentence_Terminal}(?=\s|$)/gu;
+  const digitOrLatin = /[\p{Nd}\p{Script=Latin}]/u;
   const sentences: string[] = [];
   let start = 0;
   for (const match of text.matchAll(endings)) {
     const end = match.index + match[0].length;
+    // A fullwidth period can also appear inside ３．５０ or example．org.
+    if (
+      match[0] === "．" &&
+      digitOrLatin.test(text.charAt(match.index - 1)) &&
+      digitOrLatin.test(text.charAt(end))
+    ) {
+      continue;
+    }
     sentences.push(text.slice(start, end));
     start = end;
   }

@@ -73,6 +73,14 @@ test("keeps repeated punctuation and closing quotes with the Japanese sentence",
   ]);
 });
 
+test("distinguishes fullwidth stops from decimal points and domain separators", () => {
+  const text = "価格は３．５０円．詳細はexample．orgです．次に進みます．";
+  assert.deepEqual(splitIntoParagraphs(text), [
+    "価格は３．５０円．詳細はexample．orgです．",
+    "次に進みます．",
+  ]);
+});
+
 test("recognizes sentence endings separated by whitespace in Arabic and Hindi", () => {
   assert.deepEqual(splitIntoParagraphs("هل بدأنا؟ نعم! مستعدون؟"), ["هل بدأنا؟ نعم!", "مستعدون؟"]);
   assert.deepEqual(splitIntoParagraphs("एक। दो। तीन।", 1), ["एक।", "दो।", "तीन।"]);
