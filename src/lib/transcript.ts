@@ -20,11 +20,14 @@ export function splitIntoParagraphs(text: string, sentencesPerParagraph = 2): st
     ? Math.max(1, Math.floor(sentencesPerParagraph))
     : 1;
 
-  // Slice between sentence endings so periods inside numbers or URLs never
-  // discard part of the transcript.
+  // Chinese and Japanese sentences can run together without spaces. Count
+  // repeated marks once and keep closing brackets and quotes with the text.
+  // Other sentence endings still need whitespace or the end of the input
+  // so periods inside numbers and URLs stay intact.
+  const endings = /[。！？｡]+[\p{Pe}\p{Pf}]*|\p{Sentence_Terminal}(?=\s|$)/gu;
   const sentences: string[] = [];
   let start = 0;
-  for (const match of text.matchAll(/[.!?](?:\s+|$)/g)) {
+  for (const match of text.matchAll(endings)) {
     const end = match.index + match[0].length;
     sentences.push(text.slice(start, end));
     start = end;

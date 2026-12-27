@@ -55,3 +55,25 @@ test("retains the current grouping while a new sentence is in progress", () => {
   assert.deepEqual(splitIntoParagraphs("One. Two! Three?"), ["One. Two!", "Three?"]);
   assert.deepEqual(splitIntoParagraphs("Waiting for more"), ["Waiting for more"]);
 });
+
+test("groups Chinese sentences without spaces and keeps the live tail", () => {
+  assert.deepEqual(splitIntoParagraphs("票价是 3.50 元。请看 example.org！还有"), [
+    "票价是 3.50 元。请看 example.org！还有",
+  ]);
+  assert.deepEqual(splitIntoParagraphs("票价是 3.50 元。请看 example.org！还有问题吗？下一站"), [
+    "票价是 3.50 元。请看 example.org！",
+    "还有问题吗？下一站",
+  ]);
+});
+
+test("keeps repeated punctuation and closing quotes with the Japanese sentence", () => {
+  assert.deepEqual(splitIntoParagraphs("始めます。「本当！？」はい。"), [
+    "始めます。「本当！？」",
+    "はい。",
+  ]);
+});
+
+test("recognizes sentence endings separated by whitespace in Arabic and Hindi", () => {
+  assert.deepEqual(splitIntoParagraphs("هل بدأنا؟ نعم! مستعدون؟"), ["هل بدأنا؟ نعم!", "مستعدون؟"]);
+  assert.deepEqual(splitIntoParagraphs("एक। दो। तीन।", 1), ["एक।", "दो।", "तीन।"]);
+});
