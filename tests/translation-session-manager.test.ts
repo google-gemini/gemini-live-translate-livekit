@@ -53,6 +53,62 @@ test("listeners share a pending bridge only within one room and language", async
   assert.equal(otherLanguage.status, "active");
 });
 
+test("new listeners wait for the last subscriber's disconnect before reusing the identity", async (t) => {
+  const manager = TranslationSessionManager.getInstance();
+  const subscribe = () => manager.getOrCreate("handoff", "fr", "speaker");
+  let finish!: () => void;
+  const disconnected = new Promise<void>((resolve) => { finish = resolve; });
+  const start = t.mock.method(TranslationBridge.prototype, "start", async function (this: TranslationBridge) {
+    this.status = "active";
+  });
+  const stop = t.mock.method(TranslationBridge.prototype, "stop");
+  stop.mock.mockImplementationOnce(async function (this: TranslationBridge) {
+    this.status = "closed";
+    await disconnected;
+    this.onStop?.();
+  });
+  t.after(() => manager.removeAllTranslations("handoff"));
+
+  const previous = await subscribe();
+  const leaving = manager.unsubscribe("handoff", "fr");
+  const joining = Promise.all([subscribe(), subscribe()]);
+  assert.equal(start.mock.callCount(), 1);
+  assert.deepEqual(manager.getActiveTranslations("handoff"), []);
+  finish();
+  await leaving;
+  const [first, second] = await joining;
+  assert.notEqual(first, previous);
+  assert.equal(first, second);
+  assert.equal(first.subscriberCount, 2);
+  assert.equal(start.mock.callCount(), 2);
+  assert.equal(stop.mock.callCount(), 1);
+});
+
+test("a waiting listener cannot start a translator in a replacement session", async (t) => {
+  const manager = TranslationSessionManager.getInstance();
+  manager.createSession("reused", "first");
+  t.after(() => manager.removeAllTranslations("reused"));
+  const start = t.mock.method(TranslationBridge.prototype, "start", async function (this: TranslationBridge) {
+    this.status = "active";
+  });
+  const bridge = await manager.getOrCreate("reused", "fr", "first");
+  let finish!: () => void;
+  const disconnected = new Promise<void>((resolve) => { finish = resolve; });
+  t.mock.method(bridge, "stop").mock.mockImplementationOnce(async () => {
+    bridge.status = "closed";
+    await disconnected;
+  });
+
+  const leaving = manager.unsubscribe("reused", "fr");
+  const joining = assert.rejects(manager.getOrCreate("reused", "fr", "first"), /Session changed/);
+  await manager.removeAllTranslations("reused");
+  manager.createSession("reused", "second");
+  finish();
+  await Promise.all([leaving, joining]);
+  assert.equal(start.mock.callCount(), 1);
+  assert.deepEqual(manager.getActiveTranslations("reused"), []);
+});
+
 test("a shared startup failure allows a fresh attempt", async (t) => {
   const manager = TranslationSessionManager.getInstance();
   const error = new Error("could not join");
