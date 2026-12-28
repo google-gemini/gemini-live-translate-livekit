@@ -98,8 +98,12 @@ class TranslationSessionManager {
       const existingBridge = languageMap.get(targetLanguage);
       const pending = existingBridge && this.pending.get(existingBridge);
       if (pending) {
+        const session = this.getSession(sessionId);
         // The bridge may have been removed during disconnect. Look it up again.
         await pending;
+        if (session !== this.getSession(sessionId)) {
+          throw new Error("Session changed while waiting for translation");
+        }
         return this.getOrCreate(sessionId, targetLanguage, organizerIdentity);
       }
       if (existingBridge && existingBridge.status === "active") {
@@ -188,6 +192,7 @@ class TranslationSessionManager {
 
     const result: TranslationInfo[] = [];
     for (const [language, bridge] of languageMap) {
+      if (bridge.subscriberCount === 0) continue;
       result.push({
         language,
         translatorIdentity: bridge.identity,
@@ -218,16 +223,19 @@ class TranslationSessionManager {
     );
 
     if (bridge.subscriberCount === 0) {
-      languageMap.delete(targetLanguage);
-      if (languageMap.size === 0) {
-        this.translations.delete(sessionId);
-      }
-
       console.log(
         `[SessionManager] No more subscribers for ${targetLanguage}, tearing down bridge`
       );
+      // Keep the identity reserved until LiveKit finishes disconnecting it.
       bridge.onStop = undefined;
-      await bridge.stop();
+      const disconnect = bridge.stop();
+      this.pending.set(bridge, disconnect);
+      try {
+        await disconnect;
+      } finally {
+        this.pending.delete(bridge);
+        this.forgetBridge(bridge);
+      }
     }
   }
 
