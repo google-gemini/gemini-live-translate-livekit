@@ -17,6 +17,7 @@
 "use client";
 
 import { useState, useCallback, useEffect, useRef } from "react";
+import { AttendeeSubscription } from "@/lib/attendee-subscription";
 import { SUPPORTED_LANGUAGES, getLanguageByCode } from "@/lib/languages";
 
 interface LanguageSelectorProps {
@@ -39,84 +40,44 @@ export default function LanguageSelector({
 }: LanguageSelectorProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const activeLanguageRef = useRef(currentLanguage);
+  const subscription = useRef<AttendeeSubscription | null>(null);
 
-  // Keep ref in sync with current language
   useEffect(() => {
-    activeLanguageRef.current = currentLanguage;
-  }, [currentLanguage]);
-
-  // Unsubscribe on unmount (attendee disconnects)
-  useEffect(() => {
+    const listener = new AttendeeSubscription(sessionId);
+    subscription.current = listener;
+    const onPageHide = (event: PageTransitionEvent) => {
+      if (!event.persisted) listener.close();
+    };
+    window.addEventListener("pagehide", onPageHide);
     return () => {
-      const lang = activeLanguageRef.current;
-      if (lang && lang !== "original") {
-        const payload = JSON.stringify({ sessionId, targetLanguage: lang });
-        const blob = new Blob([payload], { type: "application/json" });
-        // sendBeacon is reliable during page unload
-        const sent = navigator.sendBeacon?.("/api/translate/unsubscribe", blob);
-        if (!sent) {
-          fetch("/api/translate/unsubscribe", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: payload,
-            keepalive: true,
-          }).catch(() => { });
-        }
-      }
+      window.removeEventListener("pagehide", onPageHide);
+      subscription.current = null;
+      listener.close();
     };
   }, [sessionId]);
 
   const handleChange = useCallback(
     async (e: React.ChangeEvent<HTMLSelectElement>) => {
-      const langCode = e.target.value;
-      const previousLanguage = activeLanguageRef.current;
+      const listener = subscription.current;
+      if (!listener) return;
+      const language = e.target.value;
       setError(null);
-
-      if (langCode === "original") {
-        // Unsubscribe from the current translation
-        if (previousLanguage && previousLanguage !== "original") {
-          fetch("/api/translate", {
-            method: "DELETE",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              sessionId,
-              targetLanguage: previousLanguage,
-            }),
-          }).catch(() => { });
-        }
-        onLanguageChange("original", null);
-        return;
-      }
-
       setLoading(true);
       try {
-        const res = await fetch("/api/translate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            sessionId,
-            targetLanguage: langCode,
-            previousLanguage:
-              previousLanguage !== "original" ? previousLanguage : undefined,
-          }),
-        });
-
-        const data = await res.json();
-
-        if (!res.ok) {
-          throw new Error(data.error || "Translation request failed");
+        const selection = await listener.select(language);
+        if (selection && subscription.current === listener) {
+          onLanguageChange(language, selection.translatorIdentity);
         }
-
-        onLanguageChange(langCode, data.translatorIdentity);
       } catch (err) {
-        setError((err as Error).message);
-        console.error("Translation request error:", err);
+        if (subscription.current === listener) {
+          setError((err as Error).message);
+          console.error("Translation request error:", err);
+        }
       } finally {
-        setLoading(false);
+        if (subscription.current === listener) setLoading(false);
       }
     },
-    [sessionId, onLanguageChange]
+    [onLanguageChange]
   );
 
   const currentLang = getLanguageByCode(currentLanguage);
