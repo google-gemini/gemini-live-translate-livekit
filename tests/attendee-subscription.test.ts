@@ -49,12 +49,16 @@ test("failed startup keeps the previous translation until the attendee leaves", 
     if (targetLanguage === "es") {
       return Response.json({ error: "unavailable" }, { status: 500 });
     }
+    if (targetLanguage === "de") {
+      return new Response("<html>Bad Gateway</html>", { status: 502 });
+    }
     return Response.json({ translatorIdentity: "translator-fr" });
   });
 
   const listener = new AttendeeSubscription("room");
   await listener.select("fr");
   await assert.rejects(listener.select("es"), /unavailable/);
+  await assert.rejects(listener.select("de"), /HTTP 502/);
   assert.deepEqual(released, []);
   listener.close(); // pagehide
   listener.close(); // React cleanup

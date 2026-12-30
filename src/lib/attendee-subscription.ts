@@ -34,10 +34,11 @@ export class AttendeeSubscription {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sessionId: this.sessionId, targetLanguage }),
       });
-      const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || "Translation request failed");
+        const data = await res.json().catch(() => null);
+        throw new Error(data?.error || `Translation request failed (HTTP ${res.status})`);
       }
+      const data = await res.json();
       if (this.closed || revision !== this.revision) {
         // A late successful response still acquired one listener on the server.
         this.release(targetLanguage);
