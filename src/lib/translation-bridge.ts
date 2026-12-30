@@ -536,10 +536,9 @@ export class TranslationBridge {
         }
         const tail = this.pendingInterimText + text;
         this.pendingInterimText = "";
-        if (text) {
+        if (tail) {
           console.log(
-            `[TranslationBridge:${this.targetLanguage}] Final Transcription:`,
-            tail.slice(0, 100)
+            `[TranslationBridge:${this.targetLanguage}] Final transcription delta (${Buffer.byteLength(tail)} bytes)`
           );
         }
         if (tail || this.interimRecipients.size > 0) {
