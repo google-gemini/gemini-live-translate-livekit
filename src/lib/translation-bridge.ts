@@ -56,6 +56,7 @@ export class TranslationBridge {
   private isReconnecting: boolean = false;
   private stopping: boolean = false;
   private pendingInterimText: string = "";
+  private readonly interimRecipients = new Set<string>();
   private interimTimeout: NodeJS.Timeout | null = null;
 
   public readonly targetLanguage: string;
@@ -148,6 +149,7 @@ export class TranslationBridge {
       this.interimTimeout = null;
     }
     this.pendingInterimText = "";
+    this.interimRecipients.clear();
 
     if (this.geminiWs) {
       this.geminiWs.close();
@@ -525,39 +527,28 @@ export class TranslationBridge {
         }
       }
 
-      // Handle output transcription (separate field from modelTurn)
-      if (serverContent?.outputTranscription?.text) {
-        const text = serverContent.outputTranscription.text;
-        const isInterim = !serverContent.turnComplete;
-
-        if (isInterim) {
-          this.handleInterimTranscription(text);
-        } else {
-          if (this.interimTimeout) {
-            clearTimeout(this.interimTimeout);
-            this.interimTimeout = null;
-          }
-          const finalText = this.pendingInterimText + text;
-          this.pendingInterimText = "";
-          console.log(
-            `[TranslationBridge:${this.targetLanguage}] Final Transcription:`,
-            finalText.slice(0, 100)
-          );
-          this.publishTranscriptionText(finalText, false);
-        }
-      }
-
-      // If turn is complete, flush remaining interim buffer and advance the segment id
+      // Completion can arrive separately after the last throttled delta.
+      const text = serverContent?.outputTranscription?.text ?? "";
       if (serverContent?.turnComplete) {
         if (this.interimTimeout) {
           clearTimeout(this.interimTimeout);
           this.interimTimeout = null;
         }
-        if (this.pendingInterimText) {
-          this.publishTranscriptionText(this.pendingInterimText, false);
-          this.pendingInterimText = "";
+        const tail = this.pendingInterimText + text;
+        this.pendingInterimText = "";
+        if (text) {
+          console.log(
+            `[TranslationBridge:${this.targetLanguage}] Final Transcription:`,
+            tail.slice(0, 100)
+          );
         }
+        if (tail || this.interimRecipients.size > 0) {
+          this.publishTranscriptionText(tail, false);
+        }
+        this.interimRecipients.clear();
         this.transcriptionSegmentId++;
+      } else if (text) {
+        this.handleInterimTranscription(text);
       }
     } catch (error) {
       console.error(
@@ -788,14 +779,20 @@ export class TranslationBridge {
     if (!this.room || !this.room.localParticipant) return;
 
     try {
-      // Find all remote participants who have set their 'language' attribute to this.targetLanguage
+      // An empty final marks an existing segment as complete. Do not create
+      // an empty segment for listeners who joined after the last delta.
       const destinationIdentities = Array.from(this.room.remoteParticipants.values())
         .filter((p) => p.attributes?.language === this.targetLanguage)
+        .filter((p) => text.length > 0 || this.interimRecipients.has(p.identity))
         .map((p) => p.identity);
 
       // If no one is listening to this language, skip publishing to save bandwidth
       if (destinationIdentities.length === 0) {
         return;
+      }
+
+      if (interim) {
+        for (const id of destinationIdentities) this.interimRecipients.add(id);
       }
 
       const payload = JSON.stringify({
@@ -810,7 +807,8 @@ export class TranslationBridge {
       await this.room.localParticipant.publishData(
         new TextEncoder().encode(payload),
         {
-          reliable: !interim, // reliable only for final transcripts, lossy for interim
+          // The viewer appends deltas. Later packets never repeat this text.
+          reliable: true,
           topic: "transcription",
           destination_identities: destinationIdentities,
         }
