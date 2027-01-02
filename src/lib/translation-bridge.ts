@@ -46,6 +46,9 @@ export type BridgeStatus = "starting" | "active" | "error" | "closed";
 export class TranslationBridge {
   private room: Room | null = null;
   private geminiWs: WebSocket | null = null;
+  private pendingGeminiWs: WebSocket | null = null;
+  private reconnectTimeout: NodeJS.Timeout | null = null;
+  private abortPendingConnect: ((error: Error) => void) | null = null;
   private audioSource: AudioSource | null = null;
   private localTrack: LocalAudioTrack | null = null;
   private publishedTrackSid: string = "";
@@ -149,9 +152,28 @@ export class TranslationBridge {
     }
     this.pendingInterimText = "";
 
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+    this.isReconnecting = false;
+
+    if (this.abortPendingConnect) {
+      const abortConnect = this.abortPendingConnect;
+      this.abortPendingConnect = null;
+      abortConnect(new Error("Bridge stopped before Gemini setup"));
+    }
+
+    if (this.pendingGeminiWs) {
+      const pendingWs = this.pendingGeminiWs;
+      this.pendingGeminiWs = null;
+      this.closeGeminiWebSocket(pendingWs);
+    }
+
     if (this.geminiWs) {
-      this.geminiWs.close();
+      const activeWs = this.geminiWs;
       this.geminiWs = null;
+      this.closeGeminiWebSocket(activeWs);
     }
 
     if (this.room) {
@@ -252,70 +274,151 @@ export class TranslationBridge {
     );
   }
 
-  private async connectGemini(): Promise<void> {
+  private createGeminiWebSocket(): WebSocket {
     const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${this.geminiApiKey}`;
+    return new WebSocket(wsUrl);
+  }
+
+  private closeGeminiWebSocket(ws: WebSocket): void {
+    ws.removeAllListeners();
+    // Keep a no-op error handler so closing a CONNECTING socket cannot emit an unhandled error.
+    ws.on("error", () => {});
+    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+      ws.close();
+    }
+  }
+
+  private scheduleReconnect(delayMs: number): void {
+    if (this.stopping || this.status !== "active") {
+      return;
+    }
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+    }
+    this.reconnectTimeout = setTimeout(() => {
+      this.reconnectTimeout = null;
+      if (this.stopping || this.status !== "active") {
+        return;
+      }
+      void this.reconnectGemini();
+    }, delayMs);
+  }
+
+  private async connectGemini(): Promise<void> {
+    if (this.stopping || this.status === "closed") {
+      throw new Error("Bridge stopped before connecting to Gemini");
+    }
 
     return new Promise<void>((resolve, reject) => {
-      this.geminiWs = new WebSocket(wsUrl);
+      const ws = this.createGeminiWebSocket();
+      this.geminiWs = ws;
+      let settled = false;
+      let checkSetup: NodeJS.Timeout | null = null;
+      let setupTimeout: NodeJS.Timeout | null = null;
 
-      this.geminiWs.on("open", () => {
+      const clearSetupTimers = () => {
+        if (checkSetup) {
+          clearInterval(checkSetup);
+          checkSetup = null;
+        }
+        if (setupTimeout) {
+          clearTimeout(setupTimeout);
+          setupTimeout = null;
+        }
+      };
+
+      const resolveSetup = () => {
+        if (settled) return;
+        settled = true;
+        if (this.abortPendingConnect === rejectSetup) {
+          this.abortPendingConnect = null;
+        }
+        clearSetupTimers();
+        resolve();
+      };
+
+      const rejectSetup = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        if (this.abortPendingConnect === rejectSetup) {
+          this.abortPendingConnect = null;
+        }
+        clearSetupTimers();
+        if (this.geminiWs === ws) {
+          this.geminiWs = null;
+        }
+        this.closeGeminiWebSocket(ws);
+        reject(error);
+      };
+
+      this.abortPendingConnect = rejectSetup;
+
+      ws.on("open", () => {
+        if (this.stopping || this.status === "closed") {
+          rejectSetup(new Error("Bridge stopped before Gemini setup"));
+          return;
+        }
         console.log(
           `[TranslationBridge:${this.targetLanguage}] Gemini WebSocket connected`
         );
-        this.sendGeminiSetup();
+        this.sendGeminiSetup(ws);
       });
 
-      this.geminiWs.on("message", (data: WebSocket.Data) => {
+      ws.on("message", (data: WebSocket.Data) => {
+        if (this.stopping || this.status === "closed") {
+          return;
+        }
         this.handleGeminiMessage(data);
-        if (!this.geminiSetupComplete) {
-          // Wait for setup complete message
-          // resolve will be called in handleGeminiMessage
+        if (this.geminiSetupComplete) {
+          resolveSetup();
         }
       });
 
-      this.geminiWs.on("error", (error) => {
+      ws.on("error", (error) => {
         console.error(
           `[TranslationBridge:${this.targetLanguage}] Gemini WebSocket error:`,
           error
         );
         if (!this.geminiSetupComplete) {
-          reject(error);
+          rejectSetup(error instanceof Error ? error : new Error(String(error)));
         }
       });
 
-      this.geminiWs.on("close", (code: number, reason: Buffer) => {
+      ws.on("close", (code: number, reason: Buffer) => {
         const reasonStr = reason.toString();
         console.log(
           `[TranslationBridge:${this.targetLanguage}] Gemini WebSocket closed`,
           { code, reason: reasonStr }
         );
         if (!this.geminiSetupComplete) {
-          reject(new Error(`Gemini WebSocket closed before setup: code=${code} reason=${reasonStr}`));
-        } else if (this.status === "active") {
+          rejectSetup(new Error(`Gemini WebSocket closed before setup: code=${code} reason=${reasonStr}`));
+        } else if (!this.stopping && this.status === "active") {
           // Auto-reconnect on GoAway or unexpected closure
           console.log(
             `[TranslationBridge:${this.targetLanguage}] Reconnecting Gemini WebSocket...`
           );
           this.geminiSetupComplete = false;
-          this.reconnectGemini();
+          void this.reconnectGemini();
         }
       });
 
-      // Store resolve for use when setup complete arrives
-      const checkSetup = setInterval(() => {
-        if (this.geminiSetupComplete) {
-          clearInterval(checkSetup);
-          resolve();
-        }
-      }, 100);
+      if (!settled) {
+        // Fallback check in case setup completes or bridge stops out-of-band
+        checkSetup = setInterval(() => {
+          if (this.stopping || this.status === "closed") {
+            rejectSetup(new Error("Bridge stopped before Gemini setup"));
+          } else if (this.geminiSetupComplete) {
+            resolveSetup();
+          }
+        }, 100);
 
-      // Timeout after 15 seconds
-      setTimeout(() => {
-        if (!this.geminiSetupComplete) {
-          clearInterval(checkSetup);
-          reject(new Error("Gemini setup timeout"));
-        }
-      }, 15000);
+        // Timeout after 15 seconds
+        setupTimeout = setTimeout(() => {
+          if (!this.geminiSetupComplete) {
+            rejectSetup(new Error("Gemini setup timeout"));
+          }
+        }, 15000);
+      }
     });
   }
 
@@ -324,31 +427,60 @@ export class TranslationBridge {
    * Reuses the existing LiveKit room + audio pipeline.
    */
   private async reconnectGemini(): Promise<void> {
+    if (this.stopping || this.status !== "active") {
+      return;
+    }
     if (this.isReconnecting) {
       console.log(
         `[TranslationBridge:${this.targetLanguage}] Reconnection already in progress. Skipping duplicate request.`
       );
       return;
     }
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
     this.isReconnecting = true;
 
+    let nextWs: WebSocket | null = null;
     try {
-      const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${this.geminiApiKey}`;
       console.log(
         `[TranslationBridge:${this.targetLanguage}] Reconnecting Gemini WebSocket with handle: ${this.resumptionHandle || "none"}...`
       );
 
-      const nextWs = new WebSocket(wsUrl);
+      nextWs = this.createGeminiWebSocket();
+      this.pendingGeminiWs = nextWs;
       let nextSetupComplete = false;
+      const ws = nextWs;
 
-      nextWs.on("open", () => {
+      ws.on("open", () => {
+        if (this.stopping || this.status !== "active") {
+          if (this.pendingGeminiWs === ws) {
+            this.pendingGeminiWs = null;
+          }
+          this.isReconnecting = false;
+          this.closeGeminiWebSocket(ws);
+          return;
+        }
         console.log(
           `[TranslationBridge:${this.targetLanguage}] Gemini reconnect WebSocket opened`
         );
-        this.sendGeminiSetup(nextWs);
+        this.sendGeminiSetup(ws);
       });
 
-      nextWs.on("message", (data: WebSocket.Data) => {
+      ws.on("message", (data: WebSocket.Data) => {
+        if (this.stopping || this.status !== "active") {
+          if (this.pendingGeminiWs === ws) {
+            this.pendingGeminiWs = null;
+          }
+          if (this.geminiWs === ws) {
+            this.geminiWs = null;
+            this.geminiSetupComplete = false;
+          }
+          this.isReconnecting = false;
+          this.closeGeminiWebSocket(ws);
+          return;
+        }
         try {
           if (!nextSetupComplete) {
             const msg = JSON.parse(data.toString());
@@ -358,17 +490,19 @@ export class TranslationBridge {
               );
               nextSetupComplete = true;
               this.geminiSetupComplete = true;
+              if (this.pendingGeminiWs === ws) {
+                this.pendingGeminiWs = null;
+              }
 
               const oldWs = this.geminiWs;
-              this.geminiWs = nextWs;
+              this.geminiWs = ws;
               this.isReconnecting = false;
 
               if (oldWs) {
                 console.log(
                   `[TranslationBridge:${this.targetLanguage}] Gracefully closing old Gemini WebSocket`
                 );
-                oldWs.removeAllListeners();
-                oldWs.close();
+                this.closeGeminiWebSocket(oldWs);
               }
               return;
             }
@@ -382,34 +516,30 @@ export class TranslationBridge {
         }
       });
 
-      nextWs.on("error", (error) => {
+      ws.on("error", (error) => {
         console.error(
           `[TranslationBridge:${this.targetLanguage}] Gemini reconnect error:`,
           error
         );
       });
 
-      nextWs.on("close", (code: number, reason: Buffer) => {
+      ws.on("close", (code: number, reason: Buffer) => {
         const reasonStr = reason.toString();
         console.log(
           `[TranslationBridge:${this.targetLanguage}] Gemini reconnect WebSocket closed`,
           { code, reason: reasonStr }
         );
 
-        if (this.geminiWs === nextWs) {
+        if (this.pendingGeminiWs === ws) {
+          this.pendingGeminiWs = null;
+        }
+
+        if (this.geminiWs === ws) {
           this.geminiSetupComplete = false;
-          if (this.status === "active") {
-            setTimeout(() => {
-              this.reconnectGemini();
-            }, 1000);
-          }
+          this.scheduleReconnect(1000);
         } else {
           this.isReconnecting = false;
-          if (this.status === "active") {
-            setTimeout(() => {
-              this.reconnectGemini();
-            }, 2000);
-          }
+          this.scheduleReconnect(2000);
         }
       });
     } catch (error) {
@@ -417,12 +547,14 @@ export class TranslationBridge {
         `[TranslationBridge:${this.targetLanguage}] Gemini reconnect initialization failed:`,
         error
       );
-      this.isReconnecting = false;
-      if (this.status === "active") {
-        setTimeout(() => {
-          this.reconnectGemini();
-        }, 5000);
+      if (nextWs) {
+        if (this.pendingGeminiWs === nextWs) {
+          this.pendingGeminiWs = null;
+        }
+        this.closeGeminiWebSocket(nextWs);
       }
+      this.isReconnecting = false;
+      this.scheduleReconnect(5000);
     }
   }
 
